@@ -112,9 +112,7 @@ function readUncompressedSize(file: JSZipObject): number | undefined {
   return typeof size === 'number' && Number.isFinite(size) ? size : undefined;
 }
 
-function textByteLength(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
-}
+const utf8Decoder = new TextDecoder();
 
 interface ZipLimitState {
   limits: ZipParseLimits;
@@ -236,9 +234,8 @@ async function readZipTextEntry(
   file: JSZipObject,
   state: ZipLimitState,
 ): Promise<string> {
-  const text = await file.async('string');
-  validateDecodedEntrySize(path, textByteLength(text), state);
-  return text;
+  const bytes = await readZipBinaryEntry(path, file, state);
+  return utf8Decoder.decode(bytes);
 }
 
 async function readZipBinaryEntry(

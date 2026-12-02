@@ -29,7 +29,9 @@ function mockLoadedZipWithoutPrivateSizes(files: Record<string, string | Uint8Ar
       path,
       {
         dir: false,
-        async: vi.fn(async () => data),
+        async: vi.fn(async () =>
+          typeof data === 'string' ? new TextEncoder().encode(data) : data,
+        ),
       },
     ]),
   );
@@ -84,6 +86,25 @@ describe('parseZip – categorization', () => {
     expect(files.slides.size).toBe(1);
     expect(files.slides.get('ppt/slides/slide1.xml')).toBe(slideXml);
   });
+
+  it.each(Object.entries({ parseZip, parseZipLazyMedia }))(
+    '%s removes the leading UTF-8 BOM from XML parts',
+    async (_name, parse) => {
+      const rels = '<?xml version="1.0" encoding="UTF-8"?><Relationships />';
+      const slide = '<p:sld>投影片\uFEFF內容</p:sld>';
+      const buffer = await buildZip([
+        SKELETON[0],
+        SKELETON[1],
+        { path: 'ppt/_rels/presentation.xml.rels', data: `\uFEFF${rels}` },
+        { path: 'ppt/slides/slide1.xml', data: `\uFEFF${slide}` },
+      ]);
+
+      const files = await parse(buffer);
+
+      expect(files.presentationRels).toBe(rels);
+      expect(files.slides.get('ppt/slides/slide1.xml')).toBe(slide);
+    },
+  );
 
   it('parses multiple slide files and keys them by their full path', async () => {
     const slide1 = '<p:sld id="1" />';
@@ -694,16 +715,13 @@ describe('parseZip limits', () => {
     );
   });
 
-  it('enforces maxEntryUncompressedBytes on text entries when pre-scan size is unavailable', async () => {
-    mockLoadedZipWithoutPrivateSizes({
-      '[Content_Types].xml': '<Types />',
-      'ppt/presentation.xml': 'x'.repeat(2048),
-      'ppt/_rels/presentation.xml.rels': '<Relationships />',
-    });
+  it('counts the UTF-8 BOM toward maxEntryUncompressedBytes when pre-scan size is unavailable', async () => {
+    const xml = '<Relationships />';
+    mockLoadedZipWithoutPrivateSizes({ 'ppt/_rels/presentation.xml.rels': `\uFEFF${xml}` });
 
-    await expect(parseZip(new ArrayBuffer(0), { maxEntryUncompressedBytes: 1024 })).rejects.toThrow(
-      /maxEntryUncompressedBytes/,
-    );
+    await expect(
+      parseZip(new ArrayBuffer(0), { maxEntryUncompressedBytes: xml.length }),
+    ).rejects.toThrow(/maxEntryUncompressedBytes/);
   });
 
   it('enforces maxTotalUncompressedBytes across text entries when pre-scan sizes are unavailable', async () => {
