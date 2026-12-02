@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-02
+
+### Fixed
+
+- Strip leading UTF-8 BOM bytes when decoding XML parts from PPTX archives while still counting
+  them toward uncompressed entry size limits.
+
 ## [1.9.0] - 2026-11-05
 
 ### Added
