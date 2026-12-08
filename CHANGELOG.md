@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-08
+
+### Added
+
+- Support GDI text records (`EMR_EXTTEXTOUTW`, `EMR_EXTTEXTOUTA`, `EMR_EXTCREATEFONTINDIRECTW`,
+  `EMR_SETTEXTCOLOR`, `EMR_SETTEXTALIGN`) and `Symbol` font Unicode mapping in EMF vector rendering
+  (ISSUES-5).
+
 ## [1.9.1] - 2026-12-02
 
 ### Fixed
