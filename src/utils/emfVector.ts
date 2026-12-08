@@ -1,54 +1,48 @@
 /**
- * EMF vector converter — turns the path/polygon subset of EMF (Enhanced Metafile)
- * drawing records into SVG geometry.
- *
- * Office writes plain vector EMF for decorative artwork (Chinese-style borders,
- * clip-art ornaments, converted shapes). Those files carry no embedded PDF and no
- * DIB, so `emfParser` classifies them as `unsupported` and nothing is drawn. In
- * practice they use a very narrow slice of GDI: solid brushes plus
- * BEGINPATH/…/FILLPATH built from MOVETOEX and POLYBEZIERTO16, which maps almost
- * one-to-one onto SVG paths.
- *
- * Supported: map modes, window/viewport mapping, world transforms, DC save/restore,
- * brush/pen objects (including stock objects), path bracket records, and the
- * polyline/polygon/bezier families in both 16-bit and 32-bit point form.
- *
- * Not supported (records are skipped, the rest of the drawing is still emitted):
- * text output, bitmap blits, clipping regions, arcs, gradients and hatch patterns.
- * The result is therefore a best-effort approximation, but a partial drawing beats
- * the blank frame the caller would otherwise show.
- *
- * GDI state, colour conversion and SVG serialization are shared with the WMF
- * converter in `gdi.ts`; this module only decodes EMF's own record framing.
+ * Converts EMF geometry and GDI text records to SVG paths and text runs.
+ * Bitmap blits, clipping, opaque text backgrounds, arcs, gradients and hatch
+ * patterns are skipped.
  */
-
 import {
   ALTERNATE_FILL,
   BS_NULL,
   Brush,
   DeviceContext,
+  GdiFont,
   IDENTITY,
   MAX_PATHS,
   MAX_POINTS_PER_RECORD,
   MAX_RECORDS,
+  MAX_TEXTS,
   MetafileVectorImage,
+  MetafileVectorText,
   PS_NULL,
   PS_STYLE_MASK,
   Pen,
   Point,
   STOCK_OBJECT_FLAG,
+  TA_UPDATECP,
   Xform,
+  baselineOffset,
   colorRefToHex,
   createDeviceContext,
+  decodeGdiText,
+  decodeGdiWideText,
   ellipseSegments,
+  estimateTextAdvance,
   fmtPoint,
+  gdiFontStack,
+  isFont,
   isPen,
+  logFontEmSize,
   mapScale,
   metafileVectorToSvg,
   multiplyXform,
   polyToSegments,
   rectCorners,
+  stockFont,
   stockObject,
+  textAnchorOf,
 } from './gdi';
 
 /** A converted EMF drawing. Coordinates are EMF device units. */
@@ -70,6 +64,8 @@ const EMR_SETVIEWPORTORGEX = 12;
 const EMR_EOF = 14;
 const EMR_SETMAPMODE = 17;
 const EMR_SETPOLYFILLMODE = 19;
+const EMR_SETTEXTALIGN = 22;
+const EMR_SETTEXTCOLOR = 24;
 const EMR_SAVEDC = 33;
 const EMR_RESTOREDC = 34;
 const EMR_SETWORLDTRANSFORM = 35;
@@ -89,6 +85,9 @@ const EMR_FILLPATH = 62;
 const EMR_STROKEANDFILLPATH = 63;
 const EMR_STROKEPATH = 64;
 const EMR_ABORTPATH = 68;
+const EMR_EXTCREATEFONTINDIRECTW = 82;
+const EMR_EXTTEXTOUTA = 83;
+const EMR_EXTTEXTOUTW = 84;
 const EMR_POLYBEZIER16 = 85;
 const EMR_POLYGON16 = 86;
 const EMR_POLYLINE16 = 87;
@@ -97,6 +96,192 @@ const EMR_POLYLINETO16 = 89;
 const EMR_POLYPOLYLINE16 = 90;
 const EMR_POLYPOLYGON16 = 91;
 const EMR_EXTCREATEPEN = 95;
+
+const GM_COMPATIBLE = 1;
+const ETO_GLYPH_INDEX = 0x0010;
+const ETO_NO_RECT = 0x0100;
+const ETO_PDY = 0x2000;
+const EMR_TEXT_OFFSET = 36;
+const utf16 = new TextDecoder('utf-16le', { ignoreBOM: true });
+
+interface EmfFont extends GdiFont {
+  averageWidth?: number;
+}
+
+interface TextRun {
+  text: string;
+  reference: Point;
+  graphicsMode: number;
+  advances: Point[] | null;
+  totalAdvance: Point;
+}
+
+function readLogFontW(data: Uint8Array, view: DataView, offset: number): EmfFont {
+  return {
+    size: logFontEmSize(view.getInt32(offset, true)) || 12,
+    averageWidth: Math.abs(view.getInt32(offset + 4, true)),
+    escapement: view.getInt32(offset + 8, true),
+    weight: view.getInt32(offset + 16, true) || 400,
+    italic: data[offset + 20] !== 0,
+    underline: data[offset + 21] !== 0,
+    strikeOut: data[offset + 22] !== 0,
+    charset: data[offset + 23],
+    pitchAndFamily: data[offset + 27],
+    facename: utf16.decode(data.subarray(offset + 28, offset + 92)).split('\0', 1)[0],
+  };
+}
+
+function readTextRun(
+  data: Uint8Array,
+  view: DataView,
+  offset: number,
+  size: number,
+  wide: boolean,
+  font: EmfFont,
+): TextRun | null {
+  if (size < EMR_TEXT_OFFSET + 24) return null;
+  const graphicsMode = view.getUint32(offset + 24, true);
+  // exScale and eyScale convert page units to physical units. This SVG uses
+  // device units, so the current page-to-device transform supplies the scale.
+  const emrText = offset + EMR_TEXT_OFFSET;
+  const count = view.getUint32(emrText + 8, true);
+  const stringOffset = view.getUint32(emrText + 12, true);
+  const options = view.getUint32(emrText + 16, true);
+  const dxField = EMR_TEXT_OFFSET + (options & ETO_NO_RECT ? 20 : 36);
+  const payloadStart = dxField + 4;
+  const stringEnd = stringOffset + count * (wide ? 2 : 1);
+  if (
+    options & ETO_GLYPH_INDEX ||
+    !count ||
+    size < payloadStart ||
+    stringOffset < payloadStart ||
+    stringEnd > size
+  )
+    return null;
+
+  const raw = data.subarray(offset + stringOffset, offset + stringEnd);
+  const decoded = wide ? decodeWideRun(raw, font) : decodeGdiText(raw, font.charset, font.facename);
+  if (!decoded.text) return null;
+  const dxOffset = view.getUint32(offset + dxField, true);
+  const stride = options & ETO_PDY ? 8 : 4;
+  const dxEnd = dxOffset + count * stride;
+  const hasDx =
+    dxOffset >= payloadStart &&
+    dxOffset % 4 === 0 &&
+    dxEnd <= size &&
+    (dxEnd <= stringOffset || dxOffset >= stringEnd);
+
+  const reference = readPointL(view, emrText);
+  if (!hasDx) {
+    const width = font.averageWidth;
+    const x = width
+      ? width * decoded.byteCounts.length
+      : estimateTextAdvance(decoded.text, font.size);
+    return {
+      text: decoded.text,
+      reference,
+      graphicsMode,
+      advances: null,
+      totalAdvance: { x, y: 0 },
+    };
+  }
+
+  let cursor = offset + dxOffset;
+  const totalAdvance = { x: 0, y: 0 };
+  const advances = decoded.byteCounts.map((units) => {
+    const advance = { x: 0, y: 0 };
+    for (let i = 0; i < units; i++) {
+      advance.x += view.getInt32(cursor, true);
+      if (stride === 8) advance.y += view.getInt32(cursor + 4, true);
+      cursor += stride;
+    }
+    totalAdvance.x += advance.x;
+    totalAdvance.y += advance.y;
+    return advance;
+  });
+  return { text: decoded.text, reference, graphicsMode, advances, totalAdvance };
+}
+
+function decodeWideRun(bytes: Uint8Array, font: GdiFont) {
+  const unicode = utf16.decode(bytes);
+  return {
+    text: decodeGdiWideText(unicode, font.facename),
+    byteCounts: Array.from(unicode, (ch) => ch.length),
+  };
+}
+
+function placeTextRun(
+  run: TextRun,
+  origin: Point,
+  dc: DeviceContext,
+  pxPerMm: Point | null,
+): { text: MetafileVectorText; end: Point } {
+  const font = dc.font;
+  const radians = (-font.escapement * Math.PI) / 1800;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const fontVector = (x: number, y: number): Point => ({
+    x: x * cos - y * sin,
+    y: x * sin + y * cos,
+  });
+  const { sx, sy } = mapScale(dc, pxPerMm);
+  const compatible = run.graphicsMode === GM_COMPATIBLE;
+  const textSx = compatible ? Math.abs(sx) : sx;
+  const textSy = compatible ? Math.abs(sy) : sy;
+  const { m11, m12, m21, m22 } = dc.xform;
+  const mapVector = ({ x, y }: Point): Point => ({
+    x: (m11 * x + m21 * y) * textSx,
+    y: (m12 * x + m22 * y) * textSy,
+  });
+  const along = mapVector(fontVector(1, 0));
+  const down = mapVector(fontVector(0, 1));
+  const angle = Math.atan2(along.y, along.x);
+  const fontSize = font.size * Math.hypot(down.x, down.y);
+  const baseline = baselineOffset(dc.textAlign, font.size);
+  const x = origin.x + baseline * down.x;
+  const y = origin.y + baseline * down.y;
+  const anchor = textAnchorOf(dc.textAlign);
+  let xs: number[] | undefined;
+  let ys: number[] | undefined;
+  if (run.advances) {
+    const anchorFactor = anchor === 'middle' ? 0.5 : anchor === 'end' ? 1 : 0;
+    let penX = -run.totalAdvance.x * anchorFactor;
+    let penY = -run.totalAdvance.y * anchorFactor;
+    const deviceCos = Math.cos(angle);
+    const deviceSin = Math.sin(angle);
+    xs = [];
+    ys = [];
+    for (const step of run.advances) {
+      const dx = penX * along.x + penY * down.x;
+      const dy = penX * along.y + penY * down.y;
+      xs.push(x + dx * deviceCos + dy * deviceSin);
+      ys.push(y - dx * deviceSin + dy * deviceCos);
+      penX += step.x;
+      penY += step.y;
+    }
+    if (ys.every((value) => Math.abs(value - y) < 1e-6)) ys = undefined;
+  }
+
+  return {
+    text: {
+      text: run.text,
+      x,
+      y,
+      xs,
+      ys,
+      fill: dc.textColor,
+      fontFamily: gdiFontStack(font),
+      fontSize,
+      fontWeight: font.weight,
+      italic: font.italic,
+      underline: font.underline,
+      strikeOut: font.strikeOut,
+      rotation: (angle * 180) / Math.PI,
+      anchor,
+    },
+    end: fontVector(run.totalAdvance.x, run.totalAdvance.y),
+  };
+}
 
 export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
   if (data.length < 88) return null;
@@ -109,9 +294,10 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
   if (!frame) return null;
 
   const paths: EmfVectorImage['paths'] = [];
+  const texts: MetafileVectorText[] = [];
   let dc: DeviceContext = createDeviceContext();
-  const dcStack: DeviceContext[] = [];
-  const objects = new Map<number, Brush | Pen>();
+  const dcStack: { dc: DeviceContext; current: Point }[] = [];
+  const objects = new Map<number, Brush | Pen | EmfFont>();
 
   // Device-space scale of the header, used to size fixed map modes.
   const pxPerMm = readPixelsPerMm(view, headerSize);
@@ -121,7 +307,6 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
   let inPathBracket = false;
   /** Current position in logical units. */
   let current: Point = { x: 0, y: 0 };
-  let emitted = false;
 
   /** Map a logical point to device space through the world transform and map mode. */
   const toDevice = (p: Point): Point => {
@@ -151,7 +336,6 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
       stroke: stroked ? dc.pen.color : 'none',
       strokeWidth: stroked ? Math.max(dc.pen.width * penScale, 0) : 0,
     });
-    emitted = true;
   };
 
   /** Add geometry to the open path, or paint it straight away outside a bracket. */
@@ -220,12 +404,13 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
           if (mode === 1) dc.xform = IDENTITY;
           else if (mode === 2) dc.xform = multiplyXform(xf, dc.xform);
           else if (mode === 3) dc.xform = multiplyXform(dc.xform, xf);
+          else if (mode === 4) dc.xform = xf;
         }
         break;
 
       // --- Device context stack ---
       case EMR_SAVEDC:
-        dcStack.push({ ...dc });
+        dcStack.push({ dc: { ...dc }, current });
         break;
       case EMR_RESTOREDC: {
         // SavedDC is a relative level: -1 pops one saved state, -2 pops two, …
@@ -233,7 +418,7 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
         const pops = level < 0 ? Math.min(-level, dcStack.length) : dcStack.length;
         for (let i = 0; i < pops; i++) {
           const restored = dcStack.pop();
-          if (restored) dc = restored;
+          if (restored) ({ dc, current } = restored);
         }
         break;
       }
@@ -280,27 +465,47 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
           });
         }
         break;
+      case EMR_EXTCREATEFONTINDIRECTW:
+        if (bodyBytes >= 96) {
+          objects.set(view.getUint32(body, true), readLogFontW(data, view, body + 4));
+        }
+        break;
       case EMR_SELECTOBJECT:
         if (bodyBytes >= 4) {
           const handle = view.getUint32(body, true);
-          if (handle & STOCK_OBJECT_FLAG) {
-            const stock = stockObject(handle);
-            if (stock) {
-              if (isPen(stock)) dc.pen = stock;
-              else dc.brush = stock;
-            }
-          } else {
-            const obj = objects.get(handle);
-            if (obj) {
-              if (isPen(obj)) dc.pen = obj;
-              else dc.brush = obj;
-            }
+          const obj =
+            handle & STOCK_OBJECT_FLAG
+              ? (stockObject(handle) ?? stockFont(handle))
+              : objects.get(handle);
+          if (obj) {
+            if (isFont(obj)) dc.font = obj;
+            else if (isPen(obj)) dc.pen = obj;
+            else dc.brush = obj;
           }
         }
         break;
       case EMR_DELETEOBJECT:
         if (bodyBytes >= 4) objects.delete(view.getUint32(body, true));
         break;
+
+      case EMR_SETTEXTALIGN:
+        if (bodyBytes >= 4) dc.textAlign = view.getUint32(body, true);
+        break;
+      case EMR_SETTEXTCOLOR:
+        if (bodyBytes >= 4) dc.textColor = colorRefToHex(view.getUint32(body, true));
+        break;
+      case EMR_EXTTEXTOUTA:
+      case EMR_EXTTEXTOUTW: {
+        if (texts.length >= MAX_TEXTS) break;
+        const run = readTextRun(data, view, offset, size, type === EMR_EXTTEXTOUTW, dc.font);
+        if (!run) break;
+        const updateCurrent = (dc.textAlign & TA_UPDATECP) !== 0;
+        const reference = updateCurrent ? current : run.reference;
+        const { text, end } = placeTextRun(run, toDevice(reference), dc, pxPerMm);
+        texts.push(text);
+        if (updateCurrent) current = { x: reference.x + end.x, y: reference.y + end.y };
+        break;
+      }
 
       // --- Path bracket ---
       case EMR_BEGINPATH:
@@ -430,15 +635,14 @@ export function parseEmfVector(data: Uint8Array): EmfVectorImage | null {
       }
 
       default:
-        // Unsupported record (text, blit, clip, arc, …) — skip it and keep going.
         break;
     }
 
     offset += size;
   }
 
-  if (!emitted) return null;
-  return { ...frame, paths };
+  if (paths.length === 0 && texts.length === 0) return null;
+  return texts.length ? { ...frame, paths, texts } : { ...frame, paths };
 }
 
 /** Serialize a converted drawing as a standalone SVG document. */

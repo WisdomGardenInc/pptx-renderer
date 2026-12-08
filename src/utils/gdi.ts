@@ -115,6 +115,7 @@ export interface MetafileVectorText {
    * substitutes a different face.
    */
   xs?: number[];
+  ys?: number[];
   fill: string;
   /** Ready-to-use CSS font-family list. */
   fontFamily: string;
@@ -237,6 +238,22 @@ export function createDeviceContext(): DeviceContext {
     vpExt: { x: 1, y: 1 },
     xform: IDENTITY,
   };
+}
+
+export function stockFont(handle: number): GdiFont | null {
+  switch (handle >>> 0) {
+    case 0x8000000a:
+    case 0x8000000b:
+    case 0x80000010:
+      return { ...DEFAULT_FONT, pitchAndFamily: 0x30 };
+    case 0x8000000c:
+    case 0x8000000d:
+    case 0x8000000e:
+    case 0x80000011:
+      return DEFAULT_FONT;
+    default:
+      return null;
+  }
 }
 
 /** Distinguishes the object kinds stored in one GDI object table. */
@@ -566,8 +583,7 @@ export function decodeGdiText(
   if (isSymbolFont(facename)) {
     let out = '';
     for (const byte of bytes) {
-      const mapped = byte >= 0x20 ? SYMBOL_TO_UNICODE[byte - 0x20] : undefined;
-      out += mapped ?? String.fromCharCode(byte);
+      out += decodeSymbolSlot(byte);
     }
     return singleByteRuns(out);
   }
@@ -586,6 +602,15 @@ export function decodeGdiText(
     return singleByteRuns(out);
   }
   return decodeDbcs(bytes, label);
+}
+
+function decodeSymbolSlot(slot: number): string {
+  return SYMBOL_TO_UNICODE[slot - 0x20] ?? String.fromCharCode(slot);
+}
+
+export function decodeGdiWideText(text: string, facename: string): string {
+  if (!isSymbolFont(facename)) return text;
+  return text.replace(/[\uf000-\uf0ff]/g, (ch) => decodeSymbolSlot(ch.charCodeAt(0) - 0xf000));
 }
 
 /**
@@ -751,7 +776,8 @@ function textToSvg(t: MetafileVectorText): string {
   // own text chunk — so the anchor has to have been folded into the positions
   // already, and only the single-position form can still carry one.
   const x = t.xs && t.xs.length > 0 ? t.xs.map(fmtNumber).join(' ') : fmtNumber(t.x);
-  const attrs = [`x="${x}"`, `y="${fmtNumber(t.y)}"`, `fill="${t.fill}"`];
+  const y = t.ys ? t.ys.map(fmtNumber).join(' ') : fmtNumber(t.y);
+  const attrs = [`x="${x}"`, `y="${y}"`, `fill="${t.fill}"`];
   attrs.push(`font-family="${escapeXml(t.fontFamily)}"`);
   attrs.push(`font-size="${fmtNumber(t.fontSize)}"`);
   if (t.fontWeight !== 400) attrs.push(`font-weight="${Math.round(t.fontWeight)}"`);

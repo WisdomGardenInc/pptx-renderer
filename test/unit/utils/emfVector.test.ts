@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import { parseEmfContent } from '../../../src/utils/emfParser';
+import { metafileVectorToSvg } from '../../../src/utils/gdi';
 import { parseEmfVector, emfVectorToSvg } from '../../../src/utils/emfVector';
 
 // ---------------------------------------------------------------------------
@@ -104,6 +106,42 @@ const createPen = (handle: number, style: number, width: number, colorRef: numbe
 const extCreatePen = (handle: number, style: number, width: number, colorRef: number) =>
   record(95, [handle, 44, 0, 44, 0, style, width, 0, colorRef, 0, 0]);
 const selectObject = (handle: number) => record(37, [handle]);
+function createFont(handle: number, name: string, charset: number): Uint8Array {
+  const logFont = new Uint8Array(92);
+  const view = new DataView(logFont.buffer);
+  view.setInt32(0, -20, true);
+  view.setInt32(16, 700, true);
+  logFont.set([1, 1, 1, charset], 20);
+  for (let i = 0; i < name.length; i++) view.setUint16(28 + i * 2, name.charCodeAt(i), true);
+  return record(82, [handle], logFont);
+}
+
+function textOut(
+  text: string | number[],
+  { x = 10, y = 20, dx = [] as number[], options = 0, graphicsMode = 2 } = {},
+): Uint8Array {
+  const wide = typeof text === 'string';
+  const bytes = text.length * (wide ? 2 : 1);
+  const dxOffset = (options & 0x0100 ? 60 : 76) + dx.length * 4;
+  const payload = new Uint8Array(dx.length * 4 + Math.ceil(bytes / 4) * 4);
+  const view = new DataView(payload.buffer);
+  dx.forEach((value, i) => view.setInt32(i * 4, value, true));
+  if (wide) {
+    for (let i = 0; i < text.length; i++) {
+      view.setUint16(dx.length * 4 + i * 2, text.charCodeAt(i), true);
+    }
+  } else {
+    payload.set(text, dx.length * 4);
+  }
+  const rectangle = options & 0x0100 ? [] : [0, 0, 0, 0];
+  const dxStart = dx.length ? dxOffset - dx.length * 4 : 0;
+  return record(
+    wide ? 84 : 83,
+    [0, 0, 0, 0, graphicsMode, 0, 0, x, y, text.length, dxOffset, options, ...rectangle, dxStart],
+    payload,
+  );
+}
+
 const beginPath = () => record(59);
 const endPath = () => record(60);
 const closeFigure = () => record(61);
@@ -534,7 +572,7 @@ describe('parseEmfVector', () => {
       expect(parseEmfVector(broken)!.paths).toHaveLength(1);
     });
 
-    it('ignores unsupported records such as text output', () => {
+    it('ignores a truncated text output record', () => {
       const data = buildEmf(buildHeader(), [
         record(84, [0, 0, 0, 0, 0, 0, 0, 0]), // EMR_EXTTEXTOUTW
         ...filledTriangle(0x000000),
@@ -559,6 +597,115 @@ describe('parseEmfVector', () => {
       const image = parseEmfVector(padded.subarray(8, 8 + source.length));
       expect(image!.paths[0].fill).toBe('#FF0000');
     });
+  });
+});
+
+describe('EMF text output', () => {
+  it('classifies text-only EMFs as vector and serializes CJK and Symbol runs to SVG', () => {
+    const result = parseEmfContent(
+      buildEmf(buildHeader(), [
+        setMapMode(MM_ANISOTROPIC),
+        setWindowExt(100, 100),
+        setViewportExt(50, 200),
+        setWorldTransform([2, 0, 0, 1, 4, 3]),
+        createFont(1, '微软雅黑', 134),
+        selectObject(1),
+        record(24, [0x000000ff]),
+        record(22, [24 | 6]),
+        textOut('中文', { x: 50, dx: [12, 24] }),
+        saveDc(),
+        createFont(2, 'Symbol', 2),
+        selectObject(2),
+        record(24, [0x00ff0000]),
+        record(22, [24]),
+        textOut('\uf064−\uf02d', { dx: [11, 12, 14] }),
+        restoreDc(-1),
+        textOut('字'),
+      ]),
+    );
+    expect(result.type).toBe('vector');
+    if (result.type !== 'vector') return;
+    expect(result.image.paths).toEqual([]);
+    const [cjk, symbol, restored] = result.image.texts!;
+    expect(cjk).toMatchObject({
+      text: '中文',
+      x: 52,
+      y: 46,
+      xs: [34, 46],
+      fill: '#FF0000',
+      fontSize: 40,
+      fontWeight: 700,
+      italic: true,
+      underline: true,
+      strikeOut: true,
+      anchor: 'middle',
+    });
+    expect(cjk.fontFamily).toContain('微软雅黑');
+    expect(symbol).toMatchObject({ text: 'δ−−', xs: [12, 23, 35], fill: '#0000FF' });
+    expect(symbol.fontFamily).toContain('Cambria Math');
+    expect(restored).toMatchObject({ text: '字', fill: '#FF0000', anchor: 'middle' });
+
+    const svg = metafileVectorToSvg(result.image);
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+    expect(doc.querySelector('parsererror')).toBeNull();
+    expect(Array.from(doc.querySelectorAll('text'), (node) => node.textContent)).toEqual([
+      '中文',
+      'δ−−',
+      '字',
+    ]);
+    expect(doc.querySelector('text')?.getAttribute('x')).toBe('34 46');
+  });
+
+  it('decodes ANSI bytes in the selected font charset and updates the current point', () => {
+    const image = parseEmfVector(
+      buildEmf(buildHeader(), [
+        createFont(1, '宋体', 134),
+        selectObject(1),
+        record(22, [24 | 1]),
+        moveTo(25, 40),
+        textOut([0xd6, 0xd0, 0xce, 0xc4], { dx: [9, 11, 13, 7] }),
+        record(40, [1]),
+        selectObject(0x8000000d),
+        selectObject(1),
+        textOut([0x80]),
+      ]),
+    );
+    expect(image!.texts![0]).toMatchObject({ text: '中文', x: 25, y: 40, xs: [25, 45] });
+    expect(image!.texts![1]).toMatchObject({ text: '€', x: 65, y: 40, fontSize: 12 });
+  });
+
+  it('combines surrogate advances and reads paired spacing when the rectangle is absent', () => {
+    const image = parseEmfVector(
+      buildEmf(buildHeader(), [
+        record(22, [24]),
+        textOut('𠀀文', { dx: [5, 2, 7, -6, 9, 0], options: 0x2100 }),
+      ]),
+    );
+    expect(image!.texts![0]).toMatchObject({ text: '𠀀文', xs: [10, 22], ys: [20, 16] });
+  });
+
+  it('keeps compatible text upright with an inverted viewport axis', () => {
+    const image = parseEmfVector(
+      buildEmf(buildHeader(), [
+        setMapMode(MM_ANISOTROPIC),
+        setWindowExt(100, 100),
+        setViewportExt(100, -100),
+        createFont(1, 'Arial', 0),
+        selectObject(1),
+        textOut('AB', { dx: [10, 10], graphicsMode: 1 }),
+      ]),
+    );
+    expect(image!.texts![0]).toMatchObject({ x: 10, xs: [10, 20], rotation: 0 });
+    expect(image!.texts![0].y).toBeCloseTo(-2.4);
+  });
+
+  it('skips font-specific glyph indexes and rejects string offsets outside the record', () => {
+    const malformed = textOut('坏');
+    new DataView(malformed.buffer).setUint32(48, malformed.length, true);
+    const image = parseEmfVector(
+      buildEmf(buildHeader(), [textOut('X', { options: 0x10 }), malformed, textOut('好')]),
+    );
+    expect(image!.texts!.map(({ text }) => text)).toEqual(['好']);
   });
 });
 
